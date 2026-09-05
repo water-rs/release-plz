@@ -648,21 +648,41 @@ impl Updater<'_> {
                 );
                 let registry_package_path = registry_package.package.package_path()?;
 
-                let are_packages_equal = self.check_package_equality(
+                // Ask the cheap question first. A commit at or before the one
+                // the registry package was published from ends the walk on
+                // its own, so there is no reason to package the crate there —
+                // and doing so can fail: the checkout of an old commit keeps
+                // the working tree's current submodules, whose crates may no
+                // longer resolve against that commit's lockfile.
+                let commit_too_old = is_commit_too_old(
                     repository,
-                    package,
-                    package_path,
-                    registry_package_path,
-                ).with_context(|| format!("failed to check package equality for `{}` at commit {current_commit_hash}", package.name))?;
-                let commit_too_old = || {
-                    is_commit_too_old(
+                    tag_commit,
+                    registry_package.published_at_sha1(),
+                    &current_commit_hash,
+                );
+                // A commit whose package cannot be built for comparison is
+                // treated as differing from the registry: the walk goes on to
+                // older commits and still stops at the published one. Failing
+                // here would abort the update for every package over one
+                // commit — typically one whose lockfile no longer resolves
+                // against a submodule that could not be rewound.
+                let are_packages_equal = !commit_too_old
+                    && match self.check_package_equality(
                         repository,
-                        tag_commit,
-                        registry_package.published_at_sha1(),
-                        &current_commit_hash,
-                    )
-                };
-                if are_packages_equal || commit_too_old() {
+                        package,
+                        package_path,
+                        registry_package_path,
+                    ) {
+                        Ok(equal) => equal,
+                        Err(err) => {
+                            warn!(
+                                "cannot compare `{}` at commit {current_commit_hash} with the registry package, treating it as changed: {err:#}",
+                                package.name
+                            );
+                            false
+                        }
+                    };
+                if are_packages_equal || commit_too_old {
                     debug!(
                         "next version calculated starting from commits after `{current_commit_hash}`"
                     );

@@ -218,10 +218,30 @@ impl Repo {
         Ok(())
     }
 
+    /// Checks out `object`, then moves every submodule to the commit the
+    /// superproject records there.
+    ///
+    /// Historical commits are checked out in a copy of the repository to
+    /// compare packages against the registry. A plain checkout keeps the
+    /// working tree's current submodule contents under an old superproject
+    /// commit, and a crate inside a submodule may then no longer resolve
+    /// against that commit's `Cargo.lock`, which fails `cargo package` for
+    /// every package. `git submodule update` fetches a recorded commit the
+    /// local submodule clone lacks (`git checkout --recurse-submodules` would
+    /// abort on it), and is a no-op for repositories without submodules.
+    ///
+    /// The rewind is best effort: a superproject commit may record a
+    /// submodule commit that no longer exists anywhere (the submodule's
+    /// history was rewritten after the pin). Such a submodule stays at its
+    /// current contents, with a warning, and whatever the caller does at that
+    /// commit has to cope with the mismatch.
     #[instrument(skip(self))]
     pub fn checkout(&self, object: &str) -> anyhow::Result<()> {
         self.git(&["checkout", object])
             .context("failed to checkout")?;
+        if let Err(err) = self.git(&["submodule", "update", "--init", "--recursive"]) {
+            warn!("submodules could not all be moved to the commits recorded at {object}: {err:#}");
+        }
         Ok(())
     }
 
