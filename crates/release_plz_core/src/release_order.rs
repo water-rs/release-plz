@@ -30,27 +30,38 @@ fn release_order_inner<'a>(
     }
     passed.push(pkg);
 
-    for d in &pkg.dependencies {
-        // Check if the dependency is part of the packages we are releasing.
-        if let Some(dep) = packages.iter().find(|p| {
-            d.name == *p.name
-              // Exclude the current package.
-              && p.name != pkg.name
-              && should_dep_be_released_before(d, pkg)
-        }) {
-            anyhow::ensure!(
-                !is_package_in(dep, passed),
-                "Circular dependency detected: {} -> {}",
-                dep.name,
-                pkg.name,
-            );
-            release_order_inner(packages, dep, order, passed)?;
-        }
+    for dep in release_deps(pkg, packages) {
+        anyhow::ensure!(
+            !is_package_in(dep, passed),
+            "Circular dependency detected: {} -> {}",
+            dep.name,
+            pkg.name,
+        );
+        release_order_inner(packages, dep, order, passed)?;
     }
 
     order.push(pkg);
     passed.clear();
     Ok(())
+}
+
+/// Return the dependencies of `pkg` that are part of `packages` and must be
+/// released before it. These are the same edges that [`release_order`] walks.
+pub(crate) fn release_deps<'a>(pkg: &'a Package, packages: &[&'a Package]) -> Vec<&'a Package> {
+    pkg.dependencies
+        .iter()
+        .filter(|d| should_dep_be_released_before(d, pkg))
+        .filter_map(|d| {
+            packages
+                .iter()
+                .find(|p| {
+                    d.name == *p.name
+                      // Exclude the current package.
+                      && p.name != pkg.name
+                })
+                .copied()
+        })
+        .collect()
 }
 
 /// Return true if the package is part of a packages array.
