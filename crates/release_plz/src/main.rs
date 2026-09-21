@@ -64,8 +64,10 @@ async fn run(args: CliArgs) -> anyhow::Result<()> {
                 .await?
                 .unwrap_or_default();
             if let Some(output_type) = cmd_args_output {
-                print_output(output_type, output);
+                print_output(output_type, &output);
             }
+            // Print the output before failing, so the report still reaches stdout.
+            output.check_failures()?;
         }
         Command::GenerateCompletions(cmd_args) => cmd_args.print(),
         Command::CheckUpdates => update_checker::check_update().await?,

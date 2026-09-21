@@ -24,6 +24,7 @@ use crate::{
     changelog_parser,
     git::forge::GitClient,
     pr_parser::{Pr, prs_from_text},
+    release_order::release_deps,
 };
 
 #[derive(Debug)]
@@ -514,6 +515,51 @@ pub struct GitRelease {
 #[derive(Serialize, Default, Debug)]
 pub struct Release {
     releases: Vec<PackageRelease>,
+    /// Packages that release-plz tried to release but failed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    failures: Vec<ReleaseFailure>,
+    /// Packages that were not attempted because they depend on a package that
+    /// failed to release.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skipped: Vec<SkippedPackage>,
+}
+
+impl Release {
+    /// Return an error if some packages failed to release or were skipped
+    /// because they depend on a failed package. The error names both sets so
+    /// that an operator can tell which crates need attention without digging
+    /// through the logs.
+    pub fn check_failures(&self) -> anyhow::Result<()> {
+        if self.failures.is_empty() && self.skipped.is_empty() {
+            return Ok(());
+        }
+        let mut message = "some packages were not released".to_string();
+        if !self.failures.is_empty() {
+            message += &format!(
+                ". Failed to release: {}",
+                self.failures
+                    .iter()
+                    .map(|f| f.package_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        if !self.skipped.is_empty() {
+            message += &format!(
+                ". Skipped because they depend on a failed package: {}",
+                self.skipped
+                    .iter()
+                    .map(|s| format!(
+                        "{} (blocked by {})",
+                        s.package_name,
+                        s.blocked_by.join(", ")
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        anyhow::bail!("{message}")
+    }
 }
 
 #[derive(Serialize, Debug)]
@@ -526,6 +572,68 @@ pub struct PackageRelease {
     /// the tag by themselves.
     tag: String,
     version: Version,
+}
+
+#[derive(Serialize, Debug)]
+pub struct ReleaseFailure {
+    package_name: String,
+    error: String,
+}
+
+#[derive(Serialize, Debug)]
+pub struct SkippedPackage {
+    package_name: String,
+    /// Failed or skipped packages that this package depends on.
+    blocked_by: Vec<String>,
+}
+
+/// Tracks the packages that can no longer be released: the ones that failed
+/// and the ones that depend on a failed package.
+/// Since packages are attempted in release order, a name in `names` blocks all
+/// its dependents, transitively.
+#[derive(Default)]
+struct BlockedPackages {
+    failures: Vec<ReleaseFailure>,
+    skipped: Vec<SkippedPackage>,
+    /// Names of the packages in `failures` and `skipped`.
+    names: HashSet<String>,
+}
+
+impl BlockedPackages {
+    /// If `package` depends on a blocked package, record it as skipped and
+    /// return the names of its blocked dependencies.
+    fn skip_if_blocked(&mut self, package: &Package, packages: &[&Package]) -> Option<Vec<String>> {
+        let blocked_by = release_deps(package, packages)
+            .iter()
+            .filter(|dep| self.names.contains(dep.name.as_str()))
+            .map(|dep| dep.name.to_string())
+            .collect::<Vec<_>>();
+        if blocked_by.is_empty() {
+            return None;
+        }
+        warn!(
+            "{} {}: skipping release because it depends on {} which could not be released",
+            package.name,
+            package.version,
+            blocked_by.join(", ")
+        );
+        self.skipped.push(SkippedPackage {
+            package_name: package.name.to_string(),
+            blocked_by: blocked_by.clone(),
+        });
+        self.names.insert(package.name.to_string());
+        Some(blocked_by)
+    }
+
+    /// Record that `package` failed to release. Its dependents are skipped.
+    fn record_failure(&mut self, package: &Package, error: &anyhow::Error) {
+        warn!("{} {}: {error:#}", package.name, package.version);
+        self.failures.push(ReleaseFailure {
+            package_name: package.name.to_string(),
+            error: format!("{error:#}"),
+        });
+        self.names.insert(package.name.to_string());
+    }
 }
 
 /// Release the project as it is.
@@ -589,10 +697,14 @@ async fn release_packages(
     }
 
     let mut package_releases: Vec<PackageRelease> = vec![];
+    let mut blocked = BlockedPackages::default();
     // The same trusted publishing token can be used for all packages.
     let mut trusted_publishing_client: Option<trusted_publishing::TrustedPublisher> = None;
-    for package in packages {
-        if let Some(pkg_release) = release_package_if_needed(
+    for &package in &packages {
+        if blocked.skip_if_blocked(package, &packages).is_some() {
+            continue;
+        }
+        match release_package_if_needed(
             input,
             project,
             package,
@@ -600,9 +712,13 @@ async fn release_packages(
             git_client,
             &mut trusted_publishing_client,
         )
-        .await?
+        .await
         {
-            package_releases.push(pkg_release);
+            Ok(Some(pkg_release)) => package_releases.push(pkg_release),
+            Ok(None) => {}
+            // A failed package must not stop the release of the packages that
+            // don't depend on it.
+            Err(e) => blocked.record_failure(package, &e),
         }
     }
     if let Some(tp) = trusted_publishing_client.as_ref()
@@ -610,9 +726,12 @@ async fn release_packages(
     {
         warn!("Failed to revoke trusted publishing token: {e:?}");
     }
-    let release = (!package_releases.is_empty()).then_some(Release {
-        releases: package_releases,
-    });
+    let release =
+        (!package_releases.is_empty() || !blocked.failures.is_empty()).then_some(Release {
+            releases: package_releases,
+            failures: blocked.failures,
+            skipped: blocked.skipped,
+        });
     Ok(release)
 }
 
@@ -1260,8 +1379,10 @@ mod tests {
     use std::sync::{LazyLock, Mutex};
 
     use fake_package::metadata::fake_metadata;
+    use fake_package::{FakeDependency, FakePackage};
 
     use super::*;
+    use crate::release_order::release_order;
 
     // Trick to avoid the tests to run concurrently.
     // It's used to not affect environment variables used in other tests
@@ -1383,5 +1504,60 @@ mod tests {
         );
 
         assert!(request.check_publish_fields().is_err());
+    }
+
+    fn pkg(name: &str, deps: &[FakeDependency]) -> Package {
+        FakePackage::new(name)
+            .with_dependencies(deps.to_vec())
+            .into()
+    }
+
+    fn dep(name: &str) -> FakeDependency {
+        FakeDependency::new(name)
+    }
+
+    /// a─►b─►d and c, which is independent. When `a` fails, `b` and `d` must
+    /// be skipped, while `c` must still be attempted.
+    #[test]
+    fn failed_package_only_blocks_its_dependents() {
+        let a = pkg("a", &[]);
+        let b = pkg("b", &[dep("a")]);
+        let c = pkg("c", &[]);
+        let d = pkg("d", &[dep("b")]);
+        let packages = [&a, &b, &c, &d];
+        let order = release_order(&packages).unwrap();
+
+        let mut blocked = BlockedPackages::default();
+        let mut attempted = vec![];
+        for &package in &order {
+            if blocked.skip_if_blocked(package, &order).is_some() {
+                continue;
+            }
+            attempted.push(package.name.to_string());
+            if package.name.as_str() == "a" {
+                blocked.record_failure(package, &anyhow::anyhow!("publish failed"));
+            }
+        }
+
+        assert_eq!(attempted, ["a", "c"]);
+        assert_eq!(blocked.failures.len(), 1);
+        assert_eq!(blocked.failures[0].package_name, "a");
+        let skipped = blocked
+            .skipped
+            .iter()
+            .map(|s| format!("{}:{}", s.package_name, s.blocked_by.join(",")))
+            .collect::<Vec<_>>();
+        assert_eq!(skipped, ["b:a", "d:b"]);
+
+        let release = Release {
+            releases: vec![],
+            failures: blocked.failures,
+            skipped: blocked.skipped,
+        };
+        let error = release.check_failures().unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "some packages were not released. Failed to release: a. Skipped because they depend on a failed package: b (blocked by a), d (blocked by b)"
+        );
     }
 }
