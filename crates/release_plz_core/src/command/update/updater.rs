@@ -631,7 +631,7 @@ impl Updater<'_> {
             u32::MAX
         };
 
-        let mut cached_package_files: Option<(String, HashSet<Utf8PathBuf>)> = None;
+        let mut cached_package_files: Option<CachedPackageFiles> = None;
 
         for _ in 0..max_analyze_commits {
             if !package_path.join("Cargo.toml").exists() {
@@ -875,7 +875,7 @@ impl Updater<'_> {
         package_path: &Utf8Path,
         repository: &Repo,
         hash: &str,
-        cached_package_files: &mut Option<(String, HashSet<Utf8PathBuf>)>,
+        cached_package_files: &mut Option<CachedPackageFiles>,
     ) -> anyhow::Result<bool> {
         let Ok(changed_files) = repository.files_of_current_commit().inspect_err(|e| {
             warn!("failed to get changed files of commit {hash}: {e:?}");
@@ -886,18 +886,9 @@ impl Updater<'_> {
         if changed_files.is_empty() {
             return Ok(false);
         }
-        let cache_valid =
-            cached_package_files
-                .as_ref()
-                .is_some_and(|(cached_hash, cached_files)| {
-                    package_files_unchanged(
-                        repository,
-                        package_path,
-                        hash,
-                        cached_hash,
-                        cached_files,
-                    )
-                });
+        let cache_valid = cached_package_files
+            .as_ref()
+            .is_some_and(|cached| package_files_unchanged(repository, package_path, hash, cached));
         if !cache_valid {
             // We run `cargo package` to get package files, which can edit files, such as `Cargo.lock`.
             // Store its path so it can be reverted after comparison.
@@ -918,39 +909,92 @@ impl Updater<'_> {
                 // `cargo package` can fail if the package doesn't contain a Cargo.toml file yet.
                 return Ok(true);
             };
-            *cached_package_files = Some((hash.to_string(), package_files));
+            *cached_package_files = Some(CachedPackageFiles {
+                commit_hash: hash.to_string(),
+                files: package_files,
+                workspace_package_section: read_workspace_package_section(repository.directory()),
+            });
         }
-        let (_, package_files) = cached_package_files
+        let cached = cached_package_files
             .as_ref()
             .expect("cached_package_files populated above");
-        Ok(!package_files.is_disjoint(&changed_files))
+        Ok(!cached.files.is_disjoint(&changed_files))
     }
+}
+
+struct CachedPackageFiles {
+    commit_hash: String,
+    files: HashSet<Utf8PathBuf>,
+    workspace_package_section: Option<String>,
+}
+
+/// Extract the `[workspace.package]` table from the root `Cargo.toml` so
+/// unrelated root manifest edits (such as `[workspace.dependencies]` or
+/// `[patch.crates-io]`) do not invalidate member crates' file-list caches.
+fn read_workspace_package_section(repo_dir: &Utf8Path) -> Option<String> {
+    let raw = fs_err::read_to_string(repo_dir.join("Cargo.toml")).ok()?;
+    let doc: toml::Value = toml::from_str(&raw).ok()?;
+    let section = doc.get("workspace")?.get("package")?;
+    Some(section.to_string())
 }
 
 /// Returns `true` when the set of files `cargo package --list` produces for
 /// `package_path` is guaranteed to be identical at `current_hash` and
-/// `cached_hash`, allowing `get_package_files` to reuse its cached result.
+/// `cached.commit_hash`, allowing `get_package_files` to reuse its cached result.
 fn package_files_unchanged(
     repository: &Repo,
     package_path: &Utf8Path,
     current_hash: &str,
-    cached_hash: &str,
-    cached_files: &HashSet<Utf8PathBuf>,
+    cached: &CachedPackageFiles,
 ) -> bool {
-    let Ok(entries) = repository.diff_name_status(current_hash, cached_hash) else {
+    let Ok(entries) = repository.diff_name_status(current_hash, &cached.commit_hash) else {
         return false;
     };
     let repo_dir = repository.directory();
     let Ok(package_rel_dir) = fs_utils::strip_prefix(package_path, repo_dir) else {
         return false;
     };
+    let is_root_pkg = package_rel_dir.as_str().is_empty();
+    let own_manifest = if is_root_pkg {
+        Utf8PathBuf::from("Cargo.toml")
+    } else {
+        package_rel_dir.join("Cargo.toml")
+    };
+    let mut workspace_package_checked = false;
     for (status, paths) in entries {
         for path in paths {
-            if matches!(
-                path.file_name(),
-                Some("Cargo.toml" | ".gitignore" | ".ignore")
-            ) {
-                return false;
+            let file_name = path.file_name();
+            if file_name == Some("Cargo.toml") {
+                if path == own_manifest {
+                    return false;
+                }
+                if path.as_str() == "Cargo.toml" {
+                    if !workspace_package_checked {
+                        workspace_package_checked = true;
+                        if read_workspace_package_section(repo_dir)
+                            != cached.workspace_package_section
+                        {
+                            return false;
+                        }
+                    }
+                    continue;
+                }
+                // A nested sub-crate's `Cargo.toml` affects this crate's
+                // file list only when the sub-crate boundary is added/removed.
+                if status != "M" && path.starts_with(package_rel_dir) {
+                    return false;
+                }
+                continue;
+            }
+            if matches!(file_name, Some(".gitignore" | ".ignore")) {
+                let parent = path.parent().unwrap_or(Utf8Path::new(""));
+                let is_ancestor = package_rel_dir.starts_with(parent);
+                let is_in_own_pkg = path.starts_with(package_rel_dir)
+                    && !is_inside_nested_package(repo_dir, package_rel_dir, &path);
+                if is_ancestor || is_in_own_pkg {
+                    return false;
+                }
+                continue;
             }
             if status == "M" {
                 continue;
@@ -959,8 +1003,8 @@ fn package_files_unchanged(
                 if !is_inside_nested_package(repo_dir, package_rel_dir, &path) {
                     return false;
                 }
-            } else if cached_files.contains(&path)
-                || !has_ancestor_manifest_below_root(repo_dir, &path)
+            } else if cached.files.contains(&path)
+                || path.parent().is_none_or(|p| p.as_str().is_empty())
             {
                 return false;
             }
@@ -981,21 +1025,6 @@ fn is_inside_nested_package(
     let mut components = rel.components().peekable();
     while let Some(comp) = components.next() {
         // Stop before the file name itself.
-        if components.peek().is_none() {
-            break;
-        }
-        dir.push(comp);
-        if dir.join("Cargo.toml").exists() {
-            return true;
-        }
-    }
-    false
-}
-
-fn has_ancestor_manifest_below_root(repo_dir: &Utf8Path, path: &Utf8Path) -> bool {
-    let mut dir = repo_dir.to_path_buf();
-    let mut components = path.components().peekable();
-    while let Some(comp) = components.next() {
         if components.peek().is_none() {
             break;
         }
@@ -1043,20 +1072,33 @@ fn get_package_files(
 ) -> anyhow::Result<HashSet<Utf8PathBuf>> {
     // Get relative path of the crate with respect to the repository because we need to compare
     // files with the git output.
-    let repository_dir = repository.directory();
+    let repository_dir = fs_utils::canonicalize_utf8(repository.directory())?;
 
     crate::get_cargo_package_files(package_path)?
         .into_iter()
-        // filter file generated by `cargo package` that isn't in git.
-        .filter(|file| file != "Cargo.toml.orig" && file != ".cargo_vcs_info.json")
-        .map(|file| {
-            // Normalize path to handle symbolic links correctly.
+        // Filter files synthesized or copied in by `cargo package` that aren't
+        // tracked inside `package_path` (such as `Cargo.toml.orig`,
+        // `.cargo_vcs_info.json`, workspace-generated `Cargo.lock`, or a
+        // workspace-inherited `README.md` / `LICENSE`).
+        .filter(|file| {
+            file != "Cargo.toml.orig" && file != ".cargo_vcs_info.json" && file != "Cargo.lock"
+        })
+        .filter_map(|file| {
             let file_path = package_path.join(file);
-            let normalized = fs_utils::canonicalize_utf8(&file_path)?;
-            let relative_path = normalized
-                .strip_prefix(repository_dir)
-                .with_context(|| format!("failed to strip {repository_dir} from {normalized}"))?;
-            Ok(relative_path.to_path_buf())
+            if !file_path.exists() {
+                return None;
+            }
+            // Normalize path to handle symbolic links correctly.
+            let normalized = match fs_utils::canonicalize_utf8(&file_path) {
+                Ok(p) => p,
+                Err(err) => return Some(Err(err)),
+            };
+            let Ok(relative_path) = normalized.strip_prefix(&repository_dir) else {
+                return Some(Err(anyhow::anyhow!(
+                    "failed to strip {repository_dir} from {normalized}"
+                )));
+            };
+            Some(Ok(relative_path.to_path_buf()))
         })
         .collect()
 }
@@ -1327,33 +1369,55 @@ mod tests {
         .into_iter()
         .collect();
 
+        // 5. Editing a sibling crate's Cargo.toml or adding workflow files outside
+        // the crate must not invalidate this crate's cache.
+        fs_err::create_dir_all(root.join("other/src")).unwrap();
+        fs_err::write(
+            root.join("other/Cargo.toml"),
+            "[package]\nname = \"other\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs_err::create_dir_all(root.join(".github/workflows")).unwrap();
+        fs_err::write(root.join(".github/workflows/ci.yml"), "name: CI\n").unwrap();
+        repo.add_all_and_commit("add sibling crate and workflow")
+            .unwrap();
+        let c_unrelated = repo.current_commit_hash().unwrap();
+
+        let mk_cache = |hash: &str| CachedPackageFiles {
+            commit_hash: hash.to_string(),
+            files: cached_files.clone(),
+            workspace_package_section: read_workspace_package_section(&root),
+        };
+
         assert!(package_files_unchanged(
             &repo,
             &pkg,
             &c_init,
-            &c_mod_own,
-            &cached_files
+            &mk_cache(&c_mod_own)
         ));
         assert!(package_files_unchanged(
             &repo,
             &pkg,
             &c_mod_own,
-            &c_add_sub,
-            &cached_files
+            &mk_cache(&c_add_sub)
         ));
         assert!(!package_files_unchanged(
             &repo,
             &pkg,
             &c_add_sub,
-            &c_add_own,
-            &cached_files
+            &mk_cache(&c_add_own)
         ));
         assert!(!package_files_unchanged(
             &repo,
             &pkg,
             &c_add_own,
+            &mk_cache(&c_edit_manifest)
+        ));
+        assert!(package_files_unchanged(
+            &repo,
+            &pkg,
             &c_edit_manifest,
-            &cached_files
+            &mk_cache(&c_unrelated)
         ));
     }
 }
