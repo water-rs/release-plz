@@ -631,6 +631,8 @@ impl Updater<'_> {
             u32::MAX
         };
 
+        let mut cached_package_files: Option<(String, HashSet<Utf8PathBuf>)> = None;
+
         for _ in 0..max_analyze_commits {
             if !package_path.join("Cargo.toml").exists() {
                 debug!(
@@ -645,8 +647,13 @@ impl Updater<'_> {
 
             // Check if files changed in git commit belong to the current package.
             // This is required because a package can contain another package in a subdirectory.
-            let are_changed_files_in_pkg = || {
-                self.are_changed_files_in_package(package_path, repository, &current_commit_hash)
+            let mut are_changed_files_in_pkg = || {
+                self.are_changed_files_in_package(
+                    package_path,
+                    repository,
+                    &current_commit_hash,
+                    &mut cached_package_files,
+                )
             };
 
             if let Some(registry_package) = registry_package {
@@ -756,6 +763,10 @@ impl Updater<'_> {
         package_path: &Utf8Path,
         registry_package_path: &Utf8Path,
     ) -> anyhow::Result<bool> {
+        if !crate::package_compare::are_cargo_toml_equal(package_path, registry_package_path) {
+            debug!("{}: Cargo.toml is different", package.name);
+            return Ok(false);
+        }
         if crate::is_readme_updated(&package.name, package_path, registry_package_path)? {
             debug!("{}: README updated", package.name);
             return Ok(false);
@@ -864,33 +875,136 @@ impl Updater<'_> {
         package_path: &Utf8Path,
         repository: &Repo,
         hash: &str,
+        cached_package_files: &mut Option<(String, HashSet<Utf8PathBuf>)>,
     ) -> anyhow::Result<bool> {
-        // We run `cargo package` to get package files, which can edit files, such as `Cargo.lock`.
-        // Store its path so it can be reverted after comparison.
-        let cargo_lock_path = self
-            .get_cargo_lock_path(repository)
-            .context("failed to determine Cargo.lock path")?;
-        let package_files_res = get_package_files(package_path, repository);
-        if let Some(cargo_lock_path) = cargo_lock_path.as_deref() {
-            // Revert any changes to `Cargo.lock`
-            repository
-                .checkout(cargo_lock_path)
-                .context("cannot revert changes introduced when comparing packages")?;
-        }
-        let Ok(package_files) = package_files_res.inspect_err(|e| {
-            debug!("failed to get package files at commit {hash}: {e:?}");
-        }) else {
-            // `cargo package` can fail if the package doesn't contain a Cargo.toml file yet.
-            return Ok(true);
-        };
         let Ok(changed_files) = repository.files_of_current_commit().inspect_err(|e| {
             warn!("failed to get changed files of commit {hash}: {e:?}");
         }) else {
             // Assume that this commit contains changes to the package.
             return Ok(true);
         };
+        if changed_files.is_empty() {
+            return Ok(false);
+        }
+        let cache_valid =
+            cached_package_files
+                .as_ref()
+                .is_some_and(|(cached_hash, cached_files)| {
+                    package_files_unchanged(
+                        repository,
+                        package_path,
+                        hash,
+                        cached_hash,
+                        cached_files,
+                    )
+                });
+        if !cache_valid {
+            // We run `cargo package` to get package files, which can edit files, such as `Cargo.lock`.
+            // Store its path so it can be reverted after comparison.
+            let cargo_lock_path = self
+                .get_cargo_lock_path(repository)
+                .context("failed to determine Cargo.lock path")?;
+            let package_files_res = get_package_files(package_path, repository);
+            if let Some(cargo_lock_path) = cargo_lock_path.as_deref() {
+                // Revert any changes to `Cargo.lock`
+                repository
+                    .checkout(cargo_lock_path)
+                    .context("cannot revert changes introduced when comparing packages")?;
+            }
+            let Ok(package_files) = package_files_res.inspect_err(|e| {
+                debug!("failed to get package files at commit {hash}: {e:?}");
+            }) else {
+                *cached_package_files = None;
+                // `cargo package` can fail if the package doesn't contain a Cargo.toml file yet.
+                return Ok(true);
+            };
+            *cached_package_files = Some((hash.to_string(), package_files));
+        }
+        let (_, package_files) = cached_package_files
+            .as_ref()
+            .expect("cached_package_files populated above");
         Ok(!package_files.is_disjoint(&changed_files))
     }
+}
+
+/// Returns `true` when the set of files `cargo package --list` produces for
+/// `package_path` is guaranteed to be identical at `current_hash` and
+/// `cached_hash`, allowing `get_package_files` to reuse its cached result.
+fn package_files_unchanged(
+    repository: &Repo,
+    package_path: &Utf8Path,
+    current_hash: &str,
+    cached_hash: &str,
+    cached_files: &HashSet<Utf8PathBuf>,
+) -> bool {
+    let Ok(entries) = repository.diff_name_status(current_hash, cached_hash) else {
+        return false;
+    };
+    let repo_dir = repository.directory();
+    let Ok(package_rel_dir) = fs_utils::strip_prefix(package_path, repo_dir) else {
+        return false;
+    };
+    for (status, paths) in entries {
+        for path in paths {
+            if matches!(
+                path.file_name(),
+                Some("Cargo.toml" | ".gitignore" | ".ignore")
+            ) {
+                return false;
+            }
+            if status == "M" {
+                continue;
+            }
+            if path.starts_with(package_rel_dir) {
+                if !is_inside_nested_package(repo_dir, package_rel_dir, &path) {
+                    return false;
+                }
+            } else if cached_files.contains(&path)
+                || !has_ancestor_manifest_below_root(repo_dir, &path)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_inside_nested_package(
+    repo_dir: &Utf8Path,
+    package_rel_dir: &Utf8Path,
+    path: &Utf8Path,
+) -> bool {
+    let Ok(rel) = path.strip_prefix(package_rel_dir) else {
+        return false;
+    };
+    let mut dir = repo_dir.join(package_rel_dir);
+    let mut components = rel.components().peekable();
+    while let Some(comp) = components.next() {
+        // Stop before the file name itself.
+        if components.peek().is_none() {
+            break;
+        }
+        dir.push(comp);
+        if dir.join("Cargo.toml").exists() {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_ancestor_manifest_below_root(repo_dir: &Utf8Path, path: &Utf8Path) -> bool {
+    let mut dir = repo_dir.to_path_buf();
+    let mut components = path.components().peekable();
+    while let Some(comp) = components.next() {
+        if components.peek().is_none() {
+            break;
+        }
+        dir.push(comp);
+        if dir.join("Cargo.toml").exists() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Check if release-plz should check the semver compatibility of the package.
@@ -1155,5 +1269,91 @@ mod tests {
         )
         .unwrap();
         assert_eq!(old, new.0);
+    }
+
+    #[test]
+    fn package_files_cache_invalidates_only_on_structural_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(&dir);
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let pkg = root.join("graphics/cherenkov");
+        let sub = pkg.join("gpu");
+        fs_err::create_dir_all(pkg.join("src")).unwrap();
+        fs_err::create_dir_all(sub.join("src")).unwrap();
+        fs_err::write(
+            pkg.join("Cargo.toml"),
+            "[package]\nname = \"cherenkov\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs_err::write(pkg.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        fs_err::write(
+            sub.join("Cargo.toml"),
+            "[package]\nname = \"cherenkov-gpu\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs_err::write(sub.join("src/lib.rs"), "pub fn b() {}\n").unwrap();
+        repo.add_all_and_commit("init crates").unwrap();
+        let c_init = repo.current_commit_hash().unwrap();
+
+        // 1. Modifying an existing source file in the crate keeps the file list unchanged.
+        fs_err::write(pkg.join("src/lib.rs"), "pub fn a() { let _ = 1; }\n").unwrap();
+        repo.add_all_and_commit("modify own lib").unwrap();
+        let c_mod_own = repo.current_commit_hash().unwrap();
+
+        // 2. Adding a new file inside a nested sub-crate keeps the parent crate's file list unchanged.
+        fs_err::write(sub.join("src/extra.rs"), "pub fn c() {}\n").unwrap();
+        repo.add_all_and_commit("add file in nested sub-crate")
+            .unwrap();
+        let c_add_sub = repo.current_commit_hash().unwrap();
+
+        // 3. Adding a new file directly inside the crate invalidates the cache.
+        fs_err::write(pkg.join("src/new.rs"), "pub fn d() {}\n").unwrap();
+        repo.add_all_and_commit("add file in own crate").unwrap();
+        let c_add_own = repo.current_commit_hash().unwrap();
+
+        // 4. Editing Cargo.toml invalidates the cache.
+        fs_err::write(
+            pkg.join("Cargo.toml"),
+            "[package]\nname = \"cherenkov\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        repo.add_all_and_commit("edit Cargo.toml").unwrap();
+        let c_edit_manifest = repo.current_commit_hash().unwrap();
+
+        let cached_files: HashSet<Utf8PathBuf> = [
+            Utf8PathBuf::from("graphics/cherenkov/Cargo.toml"),
+            Utf8PathBuf::from("graphics/cherenkov/src/lib.rs"),
+        ]
+        .into_iter()
+        .collect();
+
+        assert!(package_files_unchanged(
+            &repo,
+            &pkg,
+            &c_init,
+            &c_mod_own,
+            &cached_files
+        ));
+        assert!(package_files_unchanged(
+            &repo,
+            &pkg,
+            &c_mod_own,
+            &c_add_sub,
+            &cached_files
+        ));
+        assert!(!package_files_unchanged(
+            &repo,
+            &pkg,
+            &c_add_sub,
+            &c_add_own,
+            &cached_files
+        ));
+        assert!(!package_files_unchanged(
+            &repo,
+            &pkg,
+            &c_add_own,
+            &c_edit_manifest,
+            &cached_files
+        ));
     }
 }

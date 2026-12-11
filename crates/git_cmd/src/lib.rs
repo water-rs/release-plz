@@ -129,6 +129,37 @@ impl Repo {
         Ok(changed_files)
     }
 
+    /// Return `(status, paths)` entries from `git diff --name-status <from> <to>`.
+    pub fn diff_name_status(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> anyhow::Result<Vec<(String, Vec<Utf8PathBuf>)>> {
+        let output = self.git(&[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-status",
+            from,
+            to,
+        ])?;
+        let mut entries = Vec::new();
+        for line in output.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let mut fields = line.split('\t');
+            let Some(status) = fields.next() else {
+                continue;
+            };
+            let paths: Vec<Utf8PathBuf> = fields.map(Utf8PathBuf::from).collect();
+            if !paths.is_empty() {
+                entries.push((status.to_string(), paths));
+            }
+        }
+        Ok(entries)
+    }
+
     pub fn changes_except_typechanges(&self) -> anyhow::Result<Vec<String>> {
         self.changes(|line| !line.starts_with("T "))
     }

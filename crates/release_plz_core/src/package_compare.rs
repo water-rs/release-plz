@@ -175,7 +175,7 @@ fn list_packaged_files(package: &Utf8Path) -> anyhow::Result<Vec<Utf8PathBuf>> {
     Ok(files)
 }
 
-fn are_cargo_toml_equal(local_package: &Utf8Path, registry_package: &Utf8Path) -> bool {
+pub(crate) fn are_cargo_toml_equal(local_package: &Utf8Path, registry_package: &Utf8Path) -> bool {
     // When a package is published to a cargo registry, the original `Cargo.toml` file is stored as
     // `Cargo.toml.orig`
     let cargo_orig = format!("{CARGO_TOML}.orig");
