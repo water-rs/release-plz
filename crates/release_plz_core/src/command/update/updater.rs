@@ -15,7 +15,7 @@ use git_cliff_core::{
     config::{ChangelogConfig, Config},
     contributor::RemoteContributor,
 };
-use git_cmd::Repo;
+use git_cmd::{CommitSummary, Repo};
 use next_version::NextVersion as _;
 use rayon::iter::{IntoParallelRefMutIterator as _, ParallelIterator as _};
 use std::sync::Once;
@@ -88,7 +88,11 @@ impl Updater<'_> {
 
         let mut old_changelogs = OldChangelogs::new();
         for (p, diff) in packages_diffs {
-            if let Some(release_commits_regex) = self.req.release_commits()
+            let workspace_version_changed = new_workspace_version.as_ref().is_some_and(|v| {
+                workspace_version_pkgs.contains(p.name.as_str()) && v != &p.version
+            });
+            if !workspace_version_changed
+                && let Some(release_commits_regex) = self.req.release_commits()
                 && !diff.any_commit_matches(release_commits_regex)
             {
                 info!("{}: no commit matches the `release_commits` regex", p.name);
@@ -221,6 +225,8 @@ impl Updater<'_> {
         registry_packages: &PackagesCollection,
         repository: &Repo,
     ) -> anyhow::Result<Vec<(&Package, Diff)>> {
+        repository.write_commit_graph();
+
         // Store diff for each package. This operation is not thread safe, so we do it in one
         // package at a time.
 
@@ -553,25 +559,8 @@ impl Updater<'_> {
         let package_path = get_package_path(package, repository, self.project.root())
             .context("failed to determine package path")?;
 
-        repository
-            .checkout_head()
-            .context("can't checkout head to calculate diff")?;
         let registry_package = registry_packages.get_registry_package(&package.name);
         let mut diff = Diff::new(registry_package.is_some());
-        let pathbufs_to_check = pathbufs_to_check(&package_path, package)?;
-        let paths_to_check: Vec<&Path> = pathbufs_to_check.iter().map(|p| p.as_ref()).collect();
-        repository
-            .checkout_last_commit_at_paths(&paths_to_check)
-            .map_err(|err| {
-                if err
-                    .to_string()
-                    .contains("Your local changes to the following files would be overwritten")
-                {
-                    err.context("The allow-dirty option can't be used in this case")
-                } else {
-                    err.context("Failed to retrieve the last commit of local repository.")
-                }
-            })?;
 
         let git_tag = self
             .project
@@ -596,21 +585,26 @@ impl Updater<'_> {
                 );
             }
         }
-        self.get_package_diff(
+        let mut checked_out_commit: Option<String> = None;
+        let diff_res = self.get_package_diff(
             &package_path,
             package,
             registry_package,
             repository,
             tag_commit.as_deref(),
             &mut diff,
-        )?;
-
-        repository
-            .checkout_head()
-            .context("can't checkout to head after calculating diff")?;
+            &mut checked_out_commit,
+        );
+        if checked_out_commit.is_some() {
+            repository
+                .checkout_head()
+                .context("can't checkout to head after calculating diff")?;
+        }
+        diff_res?;
         Ok(diff)
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn get_package_diff(
         &self,
         package_path: &Utf8Path,
@@ -619,105 +613,134 @@ impl Updater<'_> {
         repository: &Repo,
         tag_commit: Option<&str>,
         diff: &mut Diff,
+        checked_out_commit: &mut Option<String>,
     ) -> anyhow::Result<()> {
         let pathbufs_to_check = pathbufs_to_check(package_path, package)?;
         let paths_to_check: Vec<&Path> = pathbufs_to_check.iter().map(|p| p.as_ref()).collect();
         let max_analyze_commits = if registry_package.is_none() {
             match self.req.max_analyze_commits() {
-                0 => u32::MAX,
-                n => n,
+                0 => None,
+                n => Some(n),
             }
         } else {
-            u32::MAX
+            None
         };
 
+        let commits = repository
+            .commits_at_paths(&paths_to_check, max_analyze_commits)
+            .context("Failed to retrieve the last commit of local repository.")?;
+        if commits.is_empty() {
+            anyhow::bail!("Failed to retrieve the last commit of local repository.");
+        }
+
+        let repo_dir = repository.directory();
+        let package_rel_dir = fs_utils::strip_prefix(package_path, repo_dir)
+            .context("failed to determine relative package path")?
+            .to_path_buf();
+        let own_manifest = own_manifest_rel_path(&package_rel_dir);
+
+        let registry_cargo_toml_bytes: Option<Vec<u8>> = registry_package
+            .and_then(|rp| rp.package.package_path().ok())
+            .and_then(|p| fs_err::read(p.join(format!("{CARGO_TOML}.orig"))).ok());
+
         let mut cached_package_files: Option<CachedPackageFiles> = None;
+        let mut nested_dirs: Option<HashSet<Utf8PathBuf>> = None;
 
-        for _ in 0..max_analyze_commits {
-            if !package_path.join("Cargo.toml").exists() {
-                debug!(
-                    "stopping diff walk for `{}`: `{}` does not exist at this commit",
-                    package.name,
-                    package_path.join("Cargo.toml")
-                );
-                break;
+        // Read `<commit>:<own_manifest>` and `<commit>:.gitmodules` in batches so
+        // commits before the stopping point never pay for unnecessary worktree checkouts.
+        const BLOB_BATCH_SIZE: usize = 128;
+        'outer: for chunk in commits.chunks(BLOB_BATCH_SIZE) {
+            let mut specs = Vec::with_capacity(chunk.len() * 2);
+            for commit in chunk {
+                specs.push(format!("{}:{own_manifest}", commit.hash));
+                specs.push(format!("{}:.gitmodules", commit.hash));
             }
-            let current_commit_message = repository.current_commit_message()?;
-            let current_commit_hash = repository.current_commit_hash()?;
+            let blobs = repository.read_blobs(&specs)?;
 
-            // Check if files changed in git commit belong to the current package.
-            // This is required because a package can contain another package in a subdirectory.
-            let mut are_changed_files_in_pkg = || {
-                self.are_changed_files_in_package(
-                    package_path,
-                    repository,
-                    &current_commit_hash,
-                    &mut cached_package_files,
-                )
-            };
+            for (idx, commit) in chunk.iter().enumerate() {
+                let own_manifest_bytes = blobs[idx * 2].as_deref();
+                let has_gitmodules = blobs[idx * 2 + 1].is_some();
 
-            if let Some(registry_package) = registry_package {
-                debug!(
-                    "package {} found in cargo registry",
-                    registry_package.package.name
-                );
-                let registry_package_path = registry_package.package.package_path()?;
-
-                // Ask the cheap question first. A commit at or before the one
-                // the registry package was published from ends the walk on
-                // its own, so there is no reason to package the crate there —
-                // and doing so can fail: the checkout of an old commit keeps
-                // the working tree's current submodules, whose crates may no
-                // longer resolve against that commit's lockfile.
-                let commit_too_old = is_commit_too_old(
-                    repository,
-                    tag_commit,
-                    registry_package.published_at_sha1(),
-                    &current_commit_hash,
-                );
-                // A commit whose package cannot be built for comparison is
-                // treated as differing from the registry: the walk goes on to
-                // older commits and still stops at the published one. Failing
-                // here would abort the update for every package over one
-                // commit — typically one whose lockfile no longer resolves
-                // against a submodule that could not be rewound.
-                let are_packages_equal = !commit_too_old
-                    && match self.check_package_equality(
-                        repository,
-                        package,
-                        package_path,
-                        registry_package_path,
-                    ) {
-                        Ok(equal) => equal,
-                        Err(err) => {
-                            warn!(
-                                "cannot compare `{}` at commit {current_commit_hash} with the registry package, treating it as changed: {err:#}",
-                                package.name
-                            );
-                            false
-                        }
-                    };
-                if are_packages_equal || commit_too_old {
+                let Some(own_manifest_bytes) = own_manifest_bytes else {
                     debug!(
-                        "next version calculated starting from commits after `{current_commit_hash}`"
+                        "stopping diff walk for `{}`: `{}` does not exist at commit {}",
+                        package.name, own_manifest, commit.hash
                     );
-                    if diff.commits.is_empty() {
-                        // Even if the packages are equal, the Cargo.lock or Cargo.toml of the
-                        // workspace might have changed.
-                        // If the dependencies changed, we add a commit to the diff.
-                        self.add_dependencies_update_if_any(
-                            diff,
-                            &registry_package.package,
-                            package,
-                            registry_package_path,
-                        )?;
+                    break 'outer;
+                };
+
+                let current_commit_hash = commit.hash.as_str();
+                let current_commit_message = commit.message.as_str();
+
+                if let Some(registry_package) = registry_package {
+                    debug!(
+                        "package {} found in cargo registry",
+                        registry_package.package.name
+                    );
+                    let registry_package_path = registry_package.package.package_path()?;
+
+                    // Ask the cheap question first. A commit at or before the one
+                    // the registry package was published from ends the walk on
+                    // its own, so there is no reason to package the crate there —
+                    // and doing so can fail: the checkout of an old commit keeps
+                    // the working tree's current submodules, whose crates may no
+                    // longer resolve against that commit's lockfile.
+                    let commit_too_old = is_commit_too_old(
+                        repository,
+                        tag_commit,
+                        registry_package.published_at_sha1(),
+                        current_commit_hash,
+                    );
+                    let cargo_toml_matches = registry_cargo_toml_bytes
+                        .as_deref()
+                        .is_some_and(|reg_bytes| reg_bytes == own_manifest_bytes);
+                    // Only check out the historical commit when its `Cargo.toml`
+                    // actually matches the registry package's `Cargo.toml.orig`.
+                    let are_packages_equal = !commit_too_old
+                        && cargo_toml_matches
+                        && {
+                            ensure_checked_out(
+                                repository,
+                                checked_out_commit,
+                                current_commit_hash,
+                            )?;
+                            match self.check_package_equality(
+                                repository,
+                                package,
+                                package_path,
+                                registry_package_path,
+                            ) {
+                                Ok(equal) => equal,
+                                Err(err) => {
+                                    warn!(
+                                        "cannot compare `{}` at commit {current_commit_hash} with the registry package, treating it as changed: {err:#}",
+                                        package.name
+                                    );
+                                    false
+                                }
+                            }
+                        };
+                    if are_packages_equal || commit_too_old {
+                        debug!(
+                            "next version calculated starting from commits after `{current_commit_hash}`"
+                        );
+                        if diff.commits.is_empty() {
+                            // Even if the packages are equal, the Cargo.lock or Cargo.toml of the
+                            // workspace might have changed.
+                            // If the dependencies changed, we add a commit to the diff.
+                            self.add_dependencies_update_if_any(
+                                diff,
+                                &registry_package.package,
+                                package,
+                                registry_package_path,
+                            )?;
+                        }
+                        // The local package is identical to the registry one, which means that
+                        // the package was published at this commit, so we will not count this commit
+                        // as part of the release.
+                        // We can process the next package.
+                        break 'outer;
                     }
-                    // The local package is identical to the registry one, which means that
-                    // the package was published at this commit, so we will not count this commit
-                    // as part of the release.
-                    // We can process the next package.
-                    break;
-                } else {
                     // When version is already bumped, we still collect commits to update the changelog,
                     // but mark that version should not be bumped further.
                     if package.version > registry_package.package.version
@@ -729,28 +752,37 @@ impl Updater<'_> {
                         );
                         diff.set_version_unpublished(registry_package.package.version.clone());
                     }
-                    if are_changed_files_in_pkg()? {
-                        debug!("packages contain different files");
-                        // At this point of the git history, the two packages are different,
-                        // which means that this commit is not present in the published package.
-                        diff.commits.push(Commit::new(
-                            current_commit_hash,
-                            current_commit_message.clone(),
-                        ));
-                    }
                 }
-            } else if are_changed_files_in_pkg()? {
-                diff.commits.push(Commit::new(
-                    current_commit_hash,
-                    current_commit_message.clone(),
-                ));
-            }
-            // Go back to the previous commit.
-            // Keep in mind that the info contained in `package` might be outdated,
-            // because commits could contain changes to Cargo.toml.
-            if let Err(_err) = repository.checkout_previous_commit_at_paths(&paths_to_check) {
-                debug!("there are no other commits");
-                break;
+
+                let in_pkg = self.are_commit_files_in_package(
+                    package_path,
+                    &package_rel_dir,
+                    &own_manifest,
+                    own_manifest_bytes,
+                    has_gitmodules,
+                    commit,
+                    repository,
+                    &mut cached_package_files,
+                    &mut nested_dirs,
+                    checked_out_commit,
+                )?;
+                if in_pkg {
+                    debug!("packages contain different files");
+                    diff.commits.push(Commit::new(
+                        current_commit_hash.to_string(),
+                        current_commit_message.to_string(),
+                    ));
+                }
+
+                // If this commit touched any nested `Cargo.toml`, the parent
+                // commit's set of nested packages may differ, so invalidate.
+                if commit.files.iter().any(|p| {
+                    p.file_name() == Some("Cargo.toml")
+                        && p != &own_manifest
+                        && p.starts_with(&package_rel_dir)
+                }) {
+                    nested_dirs = None;
+                }
             }
         }
         Ok(())
@@ -869,23 +901,89 @@ impl Updater<'_> {
         Ok(next_version)
     }
 
-    /// `hash` is only used for logging purposes.
-    fn are_changed_files_in_package(
+    #[expect(clippy::too_many_arguments)]
+    fn are_commit_files_in_package(
         &self,
         package_path: &Utf8Path,
+        package_rel_dir: &Utf8Path,
+        own_manifest: &Utf8Path,
+        own_manifest_bytes: &[u8],
+        has_gitmodules: bool,
+        commit: &CommitSummary,
         repository: &Repo,
-        hash: &str,
         cached_package_files: &mut Option<CachedPackageFiles>,
+        nested_dirs: &mut Option<HashSet<Utf8PathBuf>>,
+        checked_out_commit: &mut Option<String>,
     ) -> anyhow::Result<bool> {
-        let Ok(changed_files) = repository.files_of_current_commit().inspect_err(|e| {
-            warn!("failed to get changed files of commit {hash}: {e:?}");
-        }) else {
-            // Assume that this commit contains changes to the package.
-            return Ok(true);
-        };
+        let changed_files = &commit.files;
         if changed_files.is_empty() {
             return Ok(false);
         }
+        // A package's own `Cargo.toml` is always part of the packaged crate.
+        if changed_files.contains(own_manifest) {
+            return Ok(true);
+        }
+
+        // Fast path without checking out the working tree or running
+        // `cargo package --list`: when the manifest has neither `package.include`
+        // nor `package.exclude` and no `.gitmodules` is present at this commit,
+        // Cargo packages every non-deleted tracked file inside `package_rel_dir`
+        // that does not sit inside a nested sub-crate (excluding special Cargo
+        // and ignore metadata files).
+        if !has_gitmodules && manifest_has_no_include_exclude(own_manifest_bytes) {
+            let dirs = match nested_dirs.as_ref() {
+                Some(dirs) => dirs,
+                None => {
+                    let loaded = repository
+                        .nested_cargo_manifest_dirs_at_commit(&commit.hash, package_rel_dir)?;
+                    nested_dirs.insert(loaded)
+                }
+            };
+            let is_root_pkg = package_rel_dir.as_str().is_empty();
+            let mut has_ambiguous = false;
+            for file in changed_files {
+                let in_own_dir = file.starts_with(package_rel_dir)
+                    && !is_inside_nested_dirs(dirs, package_rel_dir, file);
+                if in_own_dir {
+                    if !commit.non_deleted_files.contains(file) {
+                        continue;
+                    }
+                    // `get_package_files` always filters out Cargo-synthesized files
+                    // and `Cargo.lock`, and Cargo does not package `.gitignore`.
+                    if matches!(
+                        file.file_name(),
+                        Some(
+                            ".gitignore"
+                                | ".gitmodules"
+                                | "Cargo.lock"
+                                | ".cargo_vcs_info.json"
+                                | "Cargo.toml.orig"
+                        )
+                    ) {
+                        continue;
+                    }
+                    if file.file_name() == Some(".ignore") {
+                        has_ambiguous = true;
+                        continue;
+                    }
+                    return Ok(true);
+                } else if !is_root_pkg
+                    && file.parent().is_none_or(|p| p.as_str().is_empty())
+                    && is_possible_workspace_inherited_doc(file)
+                {
+                    // A root-level README or LICENSE file may be inherited by a
+                    // member crate via `readme.workspace` / `license-file.workspace`.
+                    has_ambiguous = true;
+                }
+            }
+            if !has_ambiguous {
+                return Ok(false);
+            }
+        }
+
+        let hash = commit.hash.as_str();
+        ensure_checked_out(repository, checked_out_commit, hash)?;
+        let repo_dir = repository.directory();
         let cache_valid = cached_package_files
             .as_ref()
             .is_some_and(|cached| package_files_unchanged(repository, package_path, hash, cached));
@@ -909,23 +1007,151 @@ impl Updater<'_> {
                 // `cargo package` can fail if the package doesn't contain a Cargo.toml file yet.
                 return Ok(true);
             };
+            let is_root_pkg = package_rel_dir.as_str().is_empty();
+            let own_manifest_packaging =
+                read_manifest_packaging_fingerprint(repo_dir, own_manifest, is_root_pkg);
             *cached_package_files = Some(CachedPackageFiles {
                 commit_hash: hash.to_string(),
                 files: package_files,
-                workspace_package_section: read_workspace_package_section(repository.directory()),
+                workspace_package_section: read_workspace_package_section(repo_dir),
+                own_manifest_packaging,
             });
         }
         let cached = cached_package_files
             .as_ref()
             .expect("cached_package_files populated above");
-        Ok(!cached.files.is_disjoint(&changed_files))
+        Ok(!cached.files.is_disjoint(changed_files))
     }
+}
+
+fn is_possible_workspace_inherited_doc(path: &Utf8Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("readme")
+        || lower.starts_with("license")
+        || lower.starts_with("licence")
+        || lower.starts_with("copying")
+        || lower.starts_with("notice")
+}
+
+fn ensure_checked_out(
+    repository: &Repo,
+    checked_out_commit: &mut Option<String>,
+    hash: &str,
+) -> anyhow::Result<()> {
+    if checked_out_commit.as_deref() != Some(hash) {
+        repository.checkout(hash)?;
+        *checked_out_commit = Some(hash.to_string());
+    }
+    Ok(())
+}
+
+fn manifest_has_no_include_exclude(manifest_bytes: &[u8]) -> bool {
+    let Ok(raw) = std::str::from_utf8(manifest_bytes) else {
+        return false;
+    };
+    let Ok(doc) = toml::from_str::<toml::Value>(raw) else {
+        return false;
+    };
+    let Some(pkg) = doc.get("package") else {
+        return false;
+    };
+    pkg.get("include").is_none() && pkg.get("exclude").is_none()
+}
+
+fn is_inside_nested_dirs(
+    nested_dirs: &HashSet<Utf8PathBuf>,
+    package_rel_dir: &Utf8Path,
+    path: &Utf8Path,
+) -> bool {
+    let Ok(rel) = path.strip_prefix(package_rel_dir) else {
+        return false;
+    };
+    let mut dir = package_rel_dir.to_path_buf();
+    let mut components = rel.components().peekable();
+    while let Some(comp) = components.next() {
+        if components.peek().is_none() {
+            break;
+        }
+        dir.push(comp);
+        if nested_dirs.contains(&dir) {
+            return true;
+        }
+    }
+    false
 }
 
 struct CachedPackageFiles {
     commit_hash: String,
     files: HashSet<Utf8PathBuf>,
     workspace_package_section: Option<String>,
+    own_manifest_packaging: Option<ManifestPackagingFingerprint>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ManifestPackagingFingerprint {
+    package_fields: Vec<(&'static str, Option<String>)>,
+    targets: Vec<(&'static str, Option<String>)>,
+    workspace_exclude: Option<String>,
+}
+
+fn own_manifest_rel_path(package_rel_dir: &Utf8Path) -> Utf8PathBuf {
+    if package_rel_dir.as_str().is_empty() {
+        Utf8PathBuf::from("Cargo.toml")
+    } else {
+        package_rel_dir.join("Cargo.toml")
+    }
+}
+
+/// Extract only the fields of a package's own `Cargo.toml` that can affect
+/// `cargo package --list`, so dependency bumps, feature edits, and workspace
+/// dependency/patch changes do not invalidate the cached file list.
+fn read_manifest_packaging_fingerprint(
+    repo_dir: &Utf8Path,
+    own_manifest: &Utf8Path,
+    is_root_pkg: bool,
+) -> Option<ManifestPackagingFingerprint> {
+    const PACKAGE_KEYS: &[&str] = &[
+        "name",
+        "edition",
+        "include",
+        "exclude",
+        "readme",
+        "license-file",
+        "build",
+        "autobins",
+        "autoexamples",
+        "autotests",
+        "autobenches",
+        "default-run",
+    ];
+    const TARGET_KEYS: &[&str] = &["lib", "bin", "example", "test", "bench"];
+
+    let raw = fs_err::read_to_string(repo_dir.join(own_manifest)).ok()?;
+    let doc: toml::Value = toml::from_str(&raw).ok()?;
+    let pkg = doc.get("package")?;
+    let package_fields = PACKAGE_KEYS
+        .iter()
+        .map(|&k| (k, pkg.get(k).map(ToString::to_string)))
+        .collect();
+    let targets = TARGET_KEYS
+        .iter()
+        .map(|&k| (k, doc.get(k).map(ToString::to_string)))
+        .collect();
+    let workspace_exclude = if is_root_pkg {
+        doc.get("workspace")
+            .and_then(|w| w.get("exclude"))
+            .map(ToString::to_string)
+    } else {
+        None
+    };
+    Some(ManifestPackagingFingerprint {
+        package_fields,
+        targets,
+        workspace_exclude,
+    })
 }
 
 /// Extract the `[workspace.package]` table from the root `Cargo.toml` so
@@ -955,18 +1181,34 @@ fn package_files_unchanged(
         return false;
     };
     let is_root_pkg = package_rel_dir.as_str().is_empty();
-    let own_manifest = if is_root_pkg {
-        Utf8PathBuf::from("Cargo.toml")
-    } else {
-        package_rel_dir.join("Cargo.toml")
-    };
+    let own_manifest = own_manifest_rel_path(package_rel_dir);
     let mut workspace_package_checked = false;
+    let mut own_manifest_checked = false;
     for (status, paths) in entries {
         for path in paths {
             let file_name = path.file_name();
             if file_name == Some("Cargo.toml") {
                 if path == own_manifest {
-                    return false;
+                    if !own_manifest_checked {
+                        own_manifest_checked = true;
+                        let current = read_manifest_packaging_fingerprint(
+                            repo_dir,
+                            &own_manifest,
+                            is_root_pkg,
+                        );
+                        if current.is_none() || current != cached.own_manifest_packaging {
+                            return false;
+                        }
+                    }
+                    if is_root_pkg && !workspace_package_checked {
+                        workspace_package_checked = true;
+                        if read_workspace_package_section(repo_dir)
+                            != cached.workspace_package_section
+                        {
+                            return false;
+                        }
+                    }
+                    continue;
                 }
                 if path.as_str() == "Cargo.toml" {
                     if !workspace_package_checked {
@@ -1353,14 +1595,24 @@ mod tests {
         repo.add_all_and_commit("add file in own crate").unwrap();
         let c_add_own = repo.current_commit_hash().unwrap();
 
-        // 4. Editing Cargo.toml invalidates the cache.
+        // 4. Editing only `[dependencies]` in own Cargo.toml keeps the cache valid.
         fs_err::write(
             pkg.join("Cargo.toml"),
-            "[package]\nname = \"cherenkov\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            "[package]\nname = \"cherenkov\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1\"\n",
         )
         .unwrap();
-        repo.add_all_and_commit("edit Cargo.toml").unwrap();
-        let c_edit_manifest = repo.current_commit_hash().unwrap();
+        repo.add_all_and_commit("edit Cargo.toml dependencies")
+            .unwrap();
+        let c_edit_deps = repo.current_commit_hash().unwrap();
+
+        // 5. Editing packaging fields (like `exclude`) in own Cargo.toml invalidates the cache.
+        fs_err::write(
+            pkg.join("Cargo.toml"),
+            "[package]\nname = \"cherenkov\"\nversion = \"0.1.0\"\nexclude = [\"benches/*\"]\n\n[dependencies]\nserde = \"1\"\n",
+        )
+        .unwrap();
+        repo.add_all_and_commit("edit Cargo.toml exclude").unwrap();
+        let c_edit_packaging = repo.current_commit_hash().unwrap();
 
         let cached_files: HashSet<Utf8PathBuf> = [
             Utf8PathBuf::from("graphics/cherenkov/Cargo.toml"),
@@ -1369,7 +1621,7 @@ mod tests {
         .into_iter()
         .collect();
 
-        // 5. Editing a sibling crate's Cargo.toml or adding workflow files outside
+        // 6. Editing a sibling crate's Cargo.toml or adding workflow files outside
         // the crate must not invalidate this crate's cache.
         fs_err::create_dir_all(root.join("other/src")).unwrap();
         fs_err::write(
@@ -1383,41 +1635,73 @@ mod tests {
             .unwrap();
         let c_unrelated = repo.current_commit_hash().unwrap();
 
-        let mk_cache = |hash: &str| CachedPackageFiles {
-            commit_hash: hash.to_string(),
-            files: cached_files.clone(),
-            workspace_package_section: read_workspace_package_section(&root),
+        let own_manifest = Utf8Path::new("graphics/cherenkov/Cargo.toml");
+        let mk_cache = |hash: &str| {
+            repo.checkout(hash).unwrap();
+            CachedPackageFiles {
+                commit_hash: hash.to_string(),
+                files: cached_files.clone(),
+                workspace_package_section: read_workspace_package_section(&root),
+                own_manifest_packaging: read_manifest_packaging_fingerprint(
+                    &root,
+                    own_manifest,
+                    false,
+                ),
+            }
         };
 
+        let cache_mod_own = mk_cache(&c_mod_own);
+        repo.checkout(&c_init).unwrap();
         assert!(package_files_unchanged(
             &repo,
             &pkg,
             &c_init,
-            &mk_cache(&c_mod_own)
+            &cache_mod_own
         ));
+
+        let cache_add_sub = mk_cache(&c_add_sub);
+        repo.checkout(&c_mod_own).unwrap();
         assert!(package_files_unchanged(
             &repo,
             &pkg,
             &c_mod_own,
-            &mk_cache(&c_add_sub)
+            &cache_add_sub
         ));
+
+        let cache_add_own = mk_cache(&c_add_own);
+        repo.checkout(&c_add_sub).unwrap();
         assert!(!package_files_unchanged(
             &repo,
             &pkg,
             &c_add_sub,
-            &mk_cache(&c_add_own)
+            &cache_add_own
         ));
-        assert!(!package_files_unchanged(
-            &repo,
-            &pkg,
-            &c_add_own,
-            &mk_cache(&c_edit_manifest)
-        ));
+
+        let cache_edit_deps = mk_cache(&c_edit_deps);
+        repo.checkout(&c_add_own).unwrap();
         assert!(package_files_unchanged(
             &repo,
             &pkg,
-            &c_edit_manifest,
-            &mk_cache(&c_unrelated)
+            &c_add_own,
+            &cache_edit_deps
+        ));
+
+        let cache_edit_packaging = mk_cache(&c_edit_packaging);
+        repo.checkout(&c_edit_deps).unwrap();
+        assert!(!package_files_unchanged(
+            &repo,
+            &pkg,
+            &c_edit_deps,
+            &cache_edit_packaging
+        ));
+
+        let cache_unrelated = mk_cache(&c_unrelated);
+        repo.checkout(&c_edit_packaging).unwrap();
+        assert!(package_files_unchanged(
+            &repo,
+            &pkg,
+            &c_edit_packaging,
+            &cache_unrelated
         ));
     }
 }

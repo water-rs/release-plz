@@ -4,11 +4,27 @@ mod cmd;
 #[cfg(feature = "test_fixture")]
 pub mod test_fixture;
 
-use std::{collections::HashSet, path::Path, process::Command};
+use std::{
+    collections::HashSet,
+    io::{BufRead, BufReader, Read, Write},
+    path::Path,
+    process::{Command, Stdio},
+};
 
 use anyhow::{Context, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use tracing::{Span, debug, instrument, trace, warn};
+
+/// Summary of a git commit returned by [`Repo::commits_at_paths`].
+#[derive(Debug, Clone)]
+pub struct CommitSummary {
+    pub hash: String,
+    pub message: String,
+    /// All paths touched by the commit (added, modified, or deleted).
+    pub files: HashSet<Utf8PathBuf>,
+    /// Paths touched by the commit that still exist in the commit's tree (status != `D`).
+    pub non_deleted_files: HashSet<Utf8PathBuf>,
+}
 
 /// Repository
 #[derive(Debug)]
@@ -219,6 +235,209 @@ impl Repo {
     /// Run a git command in the repository git directory
     pub fn git(&self, args: &[&str]) -> anyhow::Result<String> {
         git_in_dir(&self.directory, args)
+    }
+
+    /// Build a commit-graph with changed-path Bloom filters so path-scoped
+    /// history walks (`git log -- <paths>`) and ancestry checks do not rescan
+    /// the full tree history on every package.
+    pub fn write_commit_graph(&self) {
+        if let Err(err) = self.git(&["commit-graph", "write", "--reachable", "--changed-paths"]) {
+            debug!("could not write git commit-graph: {err:#}");
+        }
+    }
+
+    /// Return commits touching `paths` (newest first) together with each
+    /// commit's hash, full message, and full set of touched files, in a single
+    /// `git log` invocation without modifying the working tree.
+    pub fn commits_at_paths(
+        &self,
+        paths: &[&Path],
+        max_count: Option<u32>,
+    ) -> anyhow::Result<Vec<CommitSummary>> {
+        let max_count_str = max_count.map(|n| n.to_string());
+        let mut args = vec![
+            "-c",
+            "core.quotepath=false",
+            "log",
+            "--format=%x1e%H%x1f%B%x1f",
+            "--name-status",
+            "--no-renames",
+            "--full-diff",
+            "--root",
+        ];
+        if let Some(ref max_str) = max_count_str {
+            args.push("-n");
+            args.push(max_str);
+        }
+        args.push("--");
+        for p in paths {
+            let path = p.to_str().context("invalid non-UTF-8 path")?;
+            args.push(path);
+        }
+
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&self.directory)
+            .args(&args)
+            .output()
+            .with_context(|| {
+                format!(
+                    "error while running git in directory `{:?}` with args `{args:?}`",
+                    self.directory
+                )
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("git log failed: {}", stderr.trim());
+        }
+        let stdout = String::from_utf8(output.stdout).context("non-UTF-8 git log output")?;
+        let mut commits = Vec::new();
+        for record in stdout.split('\x1e') {
+            if record.is_empty() {
+                continue;
+            }
+            let Some((hash, rest)) = record.split_once('\x1f') else {
+                continue;
+            };
+            let Some((message, files_part)) = rest.rsplit_once('\x1f') else {
+                continue;
+            };
+            let mut files = HashSet::new();
+            let mut non_deleted_files = HashSet::new();
+            for line in files_part.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some((status, path)) = line.split_once('\t') {
+                    let path_buf = Utf8PathBuf::from(path);
+                    if status != "D" {
+                        non_deleted_files.insert(path_buf.clone());
+                    }
+                    files.insert(path_buf);
+                }
+            }
+            commits.push(CommitSummary {
+                hash: hash.trim().to_string(),
+                message: message.trim().to_string(),
+                files,
+                non_deleted_files,
+            });
+        }
+        Ok(commits)
+    }
+
+    /// Read git blobs for `<commit>:<path>` specs in a single `git cat-file --batch`
+    /// process. Missing entries or non-blob objects yield `None`.
+    pub fn read_blobs(&self, specs: &[String]) -> anyhow::Result<Vec<Option<Vec<u8>>>> {
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(&self.directory)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("failed to spawn git cat-file --batch")?;
+
+        let mut stdin = child.stdin.take().context("missing cat-file stdin")?;
+        let stdout = child.stdout.take().context("missing cat-file stdout")?;
+
+        let results: anyhow::Result<Vec<Option<Vec<u8>>>> = std::thread::scope(|s| {
+            let writer = s.spawn(move || -> anyhow::Result<()> {
+                for spec in specs {
+                    writeln!(stdin, "{spec}")?;
+                }
+                stdin.flush()?;
+                Ok(())
+            });
+
+            let mut reader = BufReader::new(stdout);
+            let mut out = Vec::with_capacity(specs.len());
+            let mut header = String::new();
+            for _ in specs {
+                header.clear();
+                let n = reader.read_line(&mut header)?;
+                if n == 0 {
+                    anyhow::bail!("unexpected EOF from git cat-file --batch");
+                }
+                let trimmed = header.trim_end_matches(['\r', '\n']);
+                if trimmed.ends_with(" missing") {
+                    out.push(None);
+                    continue;
+                }
+                let mut parts = trimmed.split_whitespace();
+                let _oid = parts.next();
+                let obj_type = parts.next().unwrap_or("");
+                let size: usize = parts
+                    .next()
+                    .context("missing object size from git cat-file --batch")?
+                    .parse()
+                    .context("invalid object size from git cat-file --batch")?;
+                let mut buf = vec![0_u8; size];
+                reader.read_exact(&mut buf)?;
+                // Consume the single trailing LF written after every object payload.
+                let mut lf = [0_u8; 1];
+                reader.read_exact(&mut lf)?;
+                if obj_type == "blob" {
+                    out.push(Some(buf));
+                } else {
+                    out.push(None);
+                }
+            }
+            writer.join().map_err(|payload| {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown panic payload");
+                anyhow!("git cat-file writer thread panicked: {msg}")
+            })??;
+            Ok(out)
+        });
+
+        let status = child.wait()?;
+        if !status.success() {
+            anyhow::bail!("git cat-file --batch exited with {status}");
+        }
+        results
+    }
+
+    /// Return all directories strictly inside `rel_dir` that contain a `Cargo.toml`
+    /// at `commit` (relative to the repository root), without touching the working tree.
+    pub fn nested_cargo_manifest_dirs_at_commit(
+        &self,
+        commit: &str,
+        rel_dir: &Utf8Path,
+    ) -> anyhow::Result<HashSet<Utf8PathBuf>> {
+        let mut args = vec![
+            "-c",
+            "core.quotepath=false",
+            "ls-tree",
+            "-r",
+            "--name-only",
+            commit,
+        ];
+        let rel_str = rel_dir.as_str();
+        if !rel_str.is_empty() {
+            args.push("--");
+            args.push(rel_str);
+        }
+        let output = self.git(&args)?;
+        let mut dirs = HashSet::new();
+        for line in output.lines() {
+            let path = Utf8Path::new(line.trim());
+            if path.file_name() == Some("Cargo.toml")
+                && let Some(parent) = path.parent()
+                && parent != rel_dir
+            {
+                dirs.insert(parent.to_path_buf());
+            }
+        }
+        Ok(dirs)
     }
 
     pub fn stash_pop(&self) -> anyhow::Result<()> {
@@ -708,5 +927,85 @@ D  crates/git_cmd/CHANGELOG.md
             fs_err::read_to_string(parent_dir.as_ref().join("backends/apple/README.md")).unwrap(),
             "in-tree\n"
         );
+    }
+
+    #[test]
+    fn write_commit_graph_creates_commit_graph_file() {
+        test_logs::init();
+        let repository_dir = tempdir().unwrap();
+        let repo = Repo::init(&repository_dir);
+        repo.write_commit_graph();
+        let objects_info = repository_dir.as_ref().join(".git/objects/info");
+        assert!(
+            objects_info.join("commit-graph").exists()
+                || objects_info.join("commit-graphs").exists(),
+            "expected git commit-graph to be written under {objects_info:?}"
+        );
+    }
+
+    #[test]
+    fn commits_at_paths_read_blobs_and_nested_manifests_work_without_checkout() {
+        test_logs::init();
+        let dir = tempdir().unwrap();
+        let repo = Repo::init(&dir);
+        let root = dir.as_ref();
+        fs_err::create_dir_all(root.join("pkg/sub/src")).unwrap();
+        fs_err::create_dir_all(root.join("pkg/src")).unwrap();
+        fs_err::write(
+            root.join("pkg/Cargo.toml"),
+            "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs_err::write(root.join("pkg/src/lib.rs"), "pub fn a() {}\n").unwrap();
+        fs_err::write(
+            root.join("pkg/sub/Cargo.toml"),
+            "[package]\nname = \"sub\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs_err::write(root.join("pkg/sub/src/lib.rs"), "pub fn b() {}\n").unwrap();
+        repo.add_all_and_commit("feat: init pkg and sub").unwrap();
+        let c1 = repo.current_commit_hash().unwrap();
+
+        fs_err::write(root.join("pkg/src/old.rs"), "pub fn old() {}\n").unwrap();
+        repo.add_all_and_commit("feat: add old.rs").unwrap();
+        let c2 = repo.current_commit_hash().unwrap();
+
+        fs_err::remove_file(root.join("pkg/src/old.rs")).unwrap();
+        repo.add_all_and_commit("chore: remove old.rs").unwrap();
+        let c3 = repo.current_commit_hash().unwrap();
+
+        let commits = repo.commits_at_paths(&[Path::new("pkg")], None).unwrap();
+        assert_eq!(commits.len(), 3);
+        assert_eq!(commits[0].hash, c3);
+        assert_eq!(commits[0].message, "chore: remove old.rs");
+        assert!(commits[0].files.contains(Utf8Path::new("pkg/src/old.rs")));
+        assert!(
+            !commits[0]
+                .non_deleted_files
+                .contains(Utf8Path::new("pkg/src/old.rs"))
+        );
+        assert_eq!(commits[1].hash, c2);
+        assert!(
+            commits[1]
+                .non_deleted_files
+                .contains(Utf8Path::new("pkg/src/old.rs"))
+        );
+        assert_eq!(commits[2].hash, c1);
+
+        let blobs = repo
+            .read_blobs(&[
+                format!("{c3}:pkg/Cargo.toml"),
+                format!("{c3}:pkg/src/old.rs"),
+                format!("{c2}:pkg/src/old.rs"),
+            ])
+            .unwrap();
+        assert!(blobs[0].is_some());
+        assert!(blobs[1].is_none());
+        assert_eq!(blobs[2].as_deref(), Some(b"pub fn old() {}\n".as_slice()));
+
+        let nested = repo
+            .nested_cargo_manifest_dirs_at_commit(&c3, Utf8Path::new("pkg"))
+            .unwrap();
+        assert_eq!(nested, HashSet::from([Utf8PathBuf::from("pkg/sub")]));
     }
 }

@@ -31,6 +31,30 @@ pub fn are_packages_equal(
         return Ok(false);
     }
 
+    // Fast path: compare regular files already present in the unpacked registry
+    // package against `local_package` before invoking `cargo package --list` on
+    // both directories. Any differing file proves the packages are unequal.
+    if let Ok(registry_disk_files) = list_packaged_files(registry_package) {
+        for rel_path in registry_disk_files {
+            if rel_path == "Cargo.toml"
+                || rel_path == "Cargo.toml.orig"
+                || rel_path == "Cargo.lock"
+                || rel_path == ".cargo_vcs_info.json"
+                || rel_path == "README.md"
+            {
+                continue;
+            }
+            let local_path = local_package.join(&rel_path);
+            if local_path.exists() && !local_path.is_symlink() {
+                let registry_path = registry_package.join(&rel_path);
+                if let Ok(false) = are_files_equal(&local_path, &registry_path) {
+                    debug!("packaged file {rel_path} differs from registry");
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
     // When a package is published to a cargo registry, the original `Cargo.toml` file is stored as `Cargo.toml.orig`.
     // We need to rename it to `Cargo.toml.orig.orig`, because this name is reserved, and `cargo package` will fail if it exists.
     rename(
