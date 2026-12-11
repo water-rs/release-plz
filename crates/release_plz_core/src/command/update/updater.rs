@@ -632,6 +632,14 @@ impl Updater<'_> {
         };
 
         for _ in 0..max_analyze_commits {
+            if !package_path.join("Cargo.toml").exists() {
+                debug!(
+                    "stopping diff walk for `{}`: `{}` does not exist at this commit",
+                    package.name,
+                    package_path.join("Cargo.toml")
+                );
+                break;
+            }
             let current_commit_message = repository.current_commit_message()?;
             let current_commit_hash = repository.current_commit_hash()?;
 

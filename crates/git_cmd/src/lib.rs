@@ -230,6 +230,13 @@ impl Repo {
     /// local submodule clone lacks (`git checkout --recurse-submodules` would
     /// abort on it), and is a no-op for repositories without submodules.
     ///
+    /// Before switching away from a commit that carries `.gitmodules`, every
+    /// submodule working tree is deinitialized (`git submodule deinit --all
+    /// --force`, keeping `.git/modules` intact) so checking out a newer commit
+    /// where a former submodule became a regular tracked directory does not
+    /// abort on untracked working-tree files. Single-file checkouts (such as
+    /// reverting `Cargo.lock`) skip submodule operations altogether.
+    ///
     /// The rewind is best effort: a superproject commit may record a
     /// submodule commit that no longer exists anywhere (the submodule's
     /// history was rewritten after the pin). Such a submodule stays at its
@@ -237,9 +244,21 @@ impl Repo {
     /// commit has to cope with the mismatch.
     #[instrument(skip(self))]
     pub fn checkout(&self, object: &str) -> anyhow::Result<()> {
+        let is_file = self.directory.join(object).is_file();
+        if !is_file
+            && self.directory.join(".gitmodules").exists()
+            && let Err(err) = self.git(&["submodule", "deinit", "--all", "--force"])
+        {
+            warn!(
+                "submodules could not all be deinitialized before checking out {object}: {err:#}"
+            );
+        }
         self.git(&["checkout", object])
             .context("failed to checkout")?;
-        if let Err(err) = self.git(&["submodule", "update", "--init", "--recursive"]) {
+        if !is_file
+            && self.directory.join(".gitmodules").exists()
+            && let Err(err) = self.git(&["submodule", "update", "--init", "--recursive"])
+        {
             warn!("submodules could not all be moved to the commits recorded at {object}: {err:#}");
         }
         Ok(())
@@ -604,5 +623,59 @@ D  crates/git_cmd/CHANGELOG.md
         let commit_hash = repo.current_commit_hash().unwrap();
         let branches = repo.get_branches_of_commit(&commit_hash).unwrap();
         assert_eq!(branches, vec![repo.original_branch()]);
+    }
+
+    #[test]
+    fn checkout_clears_submodule_before_returning_to_tracked_directory() {
+        test_logs::init();
+        let sub_dir = tempdir().unwrap();
+        let sub = Repo::init(&sub_dir);
+        fs_err::write(sub_dir.as_ref().join(".gitignore"), b"target/\n").unwrap();
+        fs_err::write(sub_dir.as_ref().join("README.md"), b"from submodule\n").unwrap();
+        sub.add_all_and_commit("init submodule").unwrap();
+
+        let parent_dir = tempdir().unwrap();
+        let repo = Repo::init(&parent_dir);
+        repo.git(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            sub_dir.as_ref().to_str().unwrap(),
+            "backends/apple",
+        ])
+        .unwrap();
+        repo.add_all_and_commit("add submodule").unwrap();
+        let submodule_commit = repo.current_commit_hash().unwrap();
+
+        // Replace the submodule with regular tracked files, matching a
+        // monorepo migration where a submodule directory becomes in-tree.
+        repo.git(&["submodule", "deinit", "--force", "backends/apple"])
+            .unwrap();
+        repo.git(&["rm", "--force", "backends/apple"]).unwrap();
+        fs_err::create_dir_all(parent_dir.as_ref().join("backends/apple")).unwrap();
+        fs_err::write(
+            parent_dir.as_ref().join("backends/apple/.gitignore"),
+            b"target/\n",
+        )
+        .unwrap();
+        fs_err::write(
+            parent_dir.as_ref().join("backends/apple/README.md"),
+            b"in-tree\n",
+        )
+        .unwrap();
+        repo.add_all_and_commit("inline backends/apple").unwrap();
+
+        repo.checkout(&submodule_commit).unwrap();
+        assert_eq!(
+            fs_err::read_to_string(parent_dir.as_ref().join("backends/apple/README.md")).unwrap(),
+            "from submodule\n"
+        );
+
+        repo.checkout_head().unwrap();
+        assert_eq!(
+            fs_err::read_to_string(parent_dir.as_ref().join("backends/apple/README.md")).unwrap(),
+            "in-tree\n"
+        );
     }
 }
